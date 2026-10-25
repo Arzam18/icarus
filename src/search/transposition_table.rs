@@ -3,10 +3,12 @@ use std::{
     sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
 };
 
-use icarus_board::{board::Board, r#move::Move};
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::score::Score;
+use crate::{
+    board::{Board, r#move::Move},
+    score::Score,
+};
 
 pub const DEFAULT_TT_SIZE: u64 = 16;
 pub const MAX_TT_SIZE: u64 = 1048576;
@@ -284,7 +286,7 @@ impl TTable {
         let mut cluster = self.entries()[index].load();
         let mut keys = cluster.keys();
 
-        let age = self.age.load(Relaxed);
+        let age = self.age.load(Relaxed) % 32;
 
         let mut cluster_idx = 0;
         let mut min_value = i32::MAX;
@@ -339,9 +341,7 @@ impl TTable {
     }
 
     pub fn age(&self) {
-        self.age
-            .fetch_update(Relaxed, Relaxed, |age| Some((age + 1) % 32))
-            .ok();
+        self.age.fetch_add(1, Relaxed);
     }
 
     pub fn hashfull(&self) -> usize {
