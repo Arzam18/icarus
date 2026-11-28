@@ -64,12 +64,16 @@ pub fn search<Node: NodeType>(
     cutnode: bool,
     thread: &mut ThreadCtx,
 ) -> Score {
-    if !Node::ROOT && (thread.abort_now || thread.global.time_manager.stop_search(thread)) {
-        if thread.id == 0 {
-            thread.global.time_manager.set_stop_flag(true);
+    if !Node::ROOT {
+        if thread.abort_now || thread.global.time_manager.stop_search(thread) {
+            if thread.id == 0 {
+                thread.global.time_manager.set_stop_flag(true);
+            }
+            thread.abort_now = true;
+            return Score::ZERO;
         }
-        thread.abort_now = true;
-        return Score::ZERO;
+
+        thread.nodes.inc();
     }
 
     thread.sel_depth = thread.sel_depth.max(ply);
@@ -83,22 +87,38 @@ pub fn search<Node: NodeType>(
         beta = beta.min(Score::new_mate(ply + 1));
 
         if alpha >= beta {
-            thread.nodes.inc();
             return alpha;
         }
     }
 
     if let Some(terminal) = pos.board().terminal_state() {
-        thread.nodes.inc();
         return match terminal {
             TerminalState::Checkmate(_) => Score::new_mated(ply),
             TerminalState::Draw => Score::ZERO,
         };
     }
 
-    if !Node::ROOT && pos.repetition() {
-        thread.nodes.inc();
-        return Score::ZERO;
+    let in_check = pos.board().checkers().is_non_empty();
+
+    if !Node::ROOT {
+        if pos.repetition() {
+            return Score::ZERO;
+        }
+
+        if alpha < Score::ZERO && pos.upcoming_repetition(ply) {
+            alpha = Score::ZERO;
+            if !in_check {
+                let eval = pos
+                    .eval(&mut thread.nnue, thread.mat_scaling)
+                    .saturating_add(thread.history.corr(pos));
+                thread
+                    .history
+                    .update_corr(pos, (depth / DEPTH_SCALE) as i16, Score::ZERO, eval);
+            }
+            if alpha >= beta {
+                return alpha;
+            }
+        }
     }
 
     if ply >= MAX_PLY {
@@ -107,10 +127,6 @@ pub fn search<Node: NodeType>(
 
     if depth <= 0 {
         return qsearch::<Node>(pos, ply, alpha, beta, thread);
-    }
-
-    if !Node::ROOT {
-        thread.nodes.inc();
     }
 
     let tt_entry = thread.global.ttable.fetch(pos.board().hash(), ply);
@@ -133,8 +149,6 @@ pub fn search<Node: NodeType>(
             _ => {}
         }
     }
-
-    let in_check = pos.board().checkers().is_non_empty();
 
     let (raw_eval, static_eval) = if in_check {
         (Score::NONE, Score::NONE)
@@ -575,7 +589,6 @@ pub fn qsearch<Node: NodeType>(
         thread.abort_now = true;
         return Score::ZERO;
     }
-    thread.nodes.inc();
     thread.sel_depth = thread.sel_depth.max(ply);
 
     if Node::PV {
@@ -593,11 +606,26 @@ pub fn qsearch<Node: NodeType>(
         return Score::ZERO;
     }
 
+    let in_check = pos.board().checkers().is_non_empty();
+    if alpha < Score::ZERO && pos.upcoming_repetition(ply) {
+        alpha = Score::ZERO;
+        if !in_check {
+            let eval = pos
+                .eval(&mut thread.nnue, thread.mat_scaling)
+                .saturating_add(thread.history.corr(pos));
+            thread
+                .history
+                .update_corr(pos, 1, Score::ZERO, eval);
+        }
+        if alpha >= beta {
+            return alpha;
+        }
+    }
+
     if ply >= MAX_PLY {
         return pos.eval(&mut thread.nnue, thread.mat_scaling);
     }
 
-    let in_check = pos.board().checkers().is_non_empty();
     let tt_entry = thread.global.ttable.fetch(pos.board().hash(), ply);
     let tt_pv = Node::PV || tt_entry.is_some_and(|e| e.flags.pv());
 
@@ -678,6 +706,9 @@ pub fn qsearch<Node: NodeType>(
             }
         }
 
+        // to avoid double counting leaf nodes of main search, which are root nodes of
+        // qsearch, we count traversed edges in qsearch instead of visited nodes.
+        thread.nodes.inc();
         pos.make_move(mv, Some(&mut thread.nnue));
         thread.global.ttable.prefetch(pos.board());
         let score = -qsearch::<Node::Next>(pos, ply + 1, -beta, -alpha, thread);
