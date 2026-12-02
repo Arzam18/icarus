@@ -2,7 +2,7 @@ use arrayvec::ArrayVec;
 use smallvec::SmallVec;
 
 use crate::{
-    board::{TerminalState, r#move::Move},
+    board::{r#move::Move, movegen::Abort},
     position::Position,
     score::Score,
     search::{
@@ -91,18 +91,22 @@ pub fn search<Node: NodeType>(
         }
     }
 
-    if let Some(terminal) = pos.board().terminal_state() {
-        return match terminal {
-            TerminalState::Checkmate(_) => Score::new_mated(ply),
-            TerminalState::Draw => Score::ZERO,
-        };
-    }
+    let in_check = pos.board().checkers().is_non_empty();
 
     let in_check = pos.board().checkers().is_non_empty();
 
     if !Node::ROOT {
-        if pos.repetition() {
+        if pos.board().insufficient_material() || pos.repetition() {
             return Score::ZERO;
+        }
+
+        if pos.board().halfmove_clock() >= 100 {
+            let mated = in_check && pos.board().gen_moves(|_| Abort::Yes) == Abort::No;
+            return if mated {
+                Score::new_mated(ply)
+            } else {
+                Score::ZERO
+            };
         }
 
         if alpha < Score::ZERO && pos.upcoming_repetition(ply) {
@@ -332,6 +336,7 @@ pub fn search<Node: NodeType>(
     let mut move_picker = MovePicker::new(tt_move, false, movepick_see_threshold());
     let mut best_score = -Score::INFINITE;
     let mut moves_seen = 0;
+    let mut legal_moves = 0;
     let mut best_move = None;
     let mut flag = TTFlag::Upper;
 
@@ -340,6 +345,7 @@ pub fn search<Node: NodeType>(
     let mut tactics = SmallVec::<[Move; 64]>::new();
 
     while let Some(mv) = move_picker.next(pos, thread) {
+        legal_moves += 1;
         if singular == Some(mv) {
             continue;
         }
@@ -545,6 +551,15 @@ pub fn search<Node: NodeType>(
         }
     }
 
+    // stalemate detection
+    if legal_moves == 0 {
+        return if in_check {
+            Score::new_mated(ply)
+        } else {
+            Score::ZERO
+        };
+    }
+
     if !singular_search {
         thread.global.ttable.store(
             pos.board().hash(),
@@ -595,15 +610,19 @@ pub fn qsearch<Node: NodeType>(
         thread.search_stack[ply as usize].pv.clear();
     }
 
-    if let Some(terminal) = pos.board().terminal_state() {
-        return match terminal {
-            TerminalState::Checkmate(_) => Score::new_mated(ply),
-            TerminalState::Draw => Score::ZERO,
-        };
+    let in_check = pos.board().checkers().is_non_empty();
+
+    if pos.board().insufficient_material() || pos.repetition() {
+        return Score::ZERO;
     }
 
-    if pos.repetition() {
-        return Score::ZERO;
+    if pos.board().halfmove_clock() >= 100 {
+        let mated = in_check && pos.board().gen_moves(|_| Abort::Yes) == Abort::No;
+        return if mated {
+            Score::new_mated(ply)
+        } else {
+            Score::ZERO
+        };
     }
 
     let in_check = pos.board().checkers().is_non_empty();
@@ -681,10 +700,12 @@ pub fn qsearch<Node: NodeType>(
     let mut best_move = None;
     let mut flag = TTFlag::Upper;
     let mut moves_seen = 0;
+    let mut legal_moves = 0;
     let mut move_picker = MovePicker::new(None, !in_check, qs_see_threshold());
     let futility = static_eval.saturating_add(qsfp_margin());
 
     while let Some(mv) = move_picker.next(pos, thread) {
+        legal_moves += 1;
         if !best_score.is_loss() {
             // LMP
             if !in_check && moves_seen > qs_lmp_limit() {
@@ -740,6 +761,17 @@ pub fn qsearch<Node: NodeType>(
         if score >= beta {
             flag = TTFlag::Lower;
             break;
+        }
+    }
+
+    // stalemate detection
+    if legal_moves == 0 {
+        // if in check we already generated evasions, otherwise we have to check
+        // if there are any quiet moves
+        if in_check {
+            return Score::new_mated(ply);
+        } else if pos.board().gen_quiet_moves(|_| Abort::Yes) == Abort::No {
+            return Score::ZERO;
         }
     }
 
